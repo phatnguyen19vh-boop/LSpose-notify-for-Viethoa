@@ -1,1 +1,357 @@
+name: Build RRO APK & APatch Module Release
 
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'input/**'
+      - 'override/**'
+      - 'config/**'
+      - 'scripts/**'
+      - 'rro-template/**'
+      - 'module-template/**'
+      - '.github/workflows/build-rro-release.yml'
+  workflow_dispatch:
+    inputs:
+      build_mode:
+        description: 'Che do dong goi (merge_split = gop split APK + override; override_only = chi override)'
+        required: true
+        type: choice
+        default: merge_split
+        options:
+          - merge_split
+          - override_only
+      target_locale:
+        description: 'Thu muc ngon ngu trong RRO (values-vi hoac values de ep tieng Viet)'
+        required: true
+        type: choice
+        default: values-vi
+        options:
+          - values-vi
+          - values
+      version_tag:
+        description: 'Tag phien ban tuy chon (bo trong de tu sinh theo ngay + run number)'
+        required: false
+        type: string
+        default: ''
+      publish_release:
+        description: 'Day thang len GitHub Releases'
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Load project config
+        id: cfg
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -a
+          source config/project.env
+          set +a
+
+          BUILD_MODE="${{ github.event.inputs.build_mode }}"
+          if [ -z "$BUILD_MODE" ]; then BUILD_MODE="$DEFAULT_BUILD_MODE"; fi
+
+          TARGET_LOCALE="${{ github.event.inputs.target_locale }}"
+          if [ -z "$TARGET_LOCALE" ]; then TARGET_LOCALE="$DEFAULT_TARGET_LOCALE"; fi
+
+          USER_TAG="${{ github.event.inputs.version_tag }}"
+          if [ -n "$USER_TAG" ]; then
+            VERSION_NAME="$USER_TAG"
+          else
+            VERSION_NAME="v$(date -u +%Y.%m.%d)-r${{ github.run_number }}"
+          fi
+
+          PUBLISH_REL="${{ github.event.inputs.publish_release }}"
+          if [ -z "$PUBLISH_REL" ]; then PUBLISH_REL="true"; fi
+
+          {
+            echo "TARGET_PACKAGE=$TARGET_PACKAGE"
+            echo "OVERLAY_PACKAGE=$OVERLAY_PACKAGE"
+            echo "OVERLAY_APK_NAME=$OVERLAY_APK_NAME"
+            echo "OVERLAY_LABEL=$OVERLAY_LABEL"
+            echo "MODULE_ID=$MODULE_ID"
+            echo "MODULE_NAME=$MODULE_NAME"
+            echo "MODULE_ZIP_PREFIX=$MODULE_ZIP_PREFIX"
+            echo "MODULE_AUTHOR=$MODULE_AUTHOR"
+            echo "MODULE_DESC=$MODULE_DESC"
+            echo "OVERLAY_PRIORITY=$OVERLAY_PRIORITY"
+            echo "MIN_SDK=$MIN_SDK"
+            echo "TARGET_SDK=$TARGET_SDK"
+            echo "IS_STATIC=$IS_STATIC"
+            echo "INCLUDE_LIB_STRINGS=$INCLUDE_LIB_STRINGS"
+            echo "BUILD_MODE=$BUILD_MODE"
+            echo "TARGET_LOCALE=$TARGET_LOCALE"
+            echo "VERSION_NAME=$VERSION_NAME"
+            echo "VERSION_CODE=${{ github.run_number }}"
+            echo "PUBLISH_REL=$PUBLISH_REL"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Locate Android SDK & install Apktool
+        id: tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "SDK root: $SDK"
+
+          BT_DIR=$(ls -d "$SDK"/build-tools/* | sort -V | tail -n1)
+          ANDROID_JAR=$(ls "$SDK"/platforms/android-*/android.jar | sort -V | tail -n1)
+          if [ -z "$BT_DIR" ] || [ -z "$ANDROID_JAR" ]; then
+            echo "::error::Khong tim thay build-tools hoac android.jar trong $SDK"
+            exit 1
+          fi
+          echo "Build tools: $BT_DIR"
+          echo "Android JAR: $ANDROID_JAR"
+
+          APKTOOL_JAR="$RUNNER_TEMP/apktool.jar"
+          DL_URL=$(curl -fsSL https://api.github.com/repos/iBotPeaches/Apktool/releases/latest \
+            | jq -r '.assets[] | select(.name | test("^apktool_.*\\.jar$")) | .browser_download_url' | head -n1 || true)
+
+          if [ -n "$DL_URL" ] && curl -fsSL -L "$DL_URL" -o "$APKTOOL_JAR"; then
+            echo "Downloaded Apktool from: $DL_URL"
+            printf '#!/usr/bin/env bash\nexec java -jar "%s" "$@"\n' "$APKTOOL_JAR" > "$RUNNER_TEMP/apktool"
+            chmod +x "$RUNNER_TEMP/apktool"
+            APKTOOL_BIN="$RUNNER_TEMP/apktool"
+          else
+            echo "Fallback to apt-get install apktool..."
+            sudo apt-get update -y
+            sudo apt-get install -y apktool
+            APKTOOL_BIN=$(command -v apktool)
+          fi
+          echo "Apktool version: $($APKTOOL_BIN --version || true)"
+
+          {
+            echo "BT_DIR=$BT_DIR"
+            echo "ANDROID_JAR=$ANDROID_JAR"
+            echo "APKTOOL_BIN=$APKTOOL_BIN"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Detect & decode APKs in input/
+        id: decode
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf build dist
+          mkdir -p build/rro-src dist
+
+          VI_APK=""
+          BASE_APK=""
+
+          while IFS= read -r -d '' f; do
+            low=$(echo "$(basename "$f")" | tr '[:upper:]' '[:lower:]')
+            if [[ "$low" == *base*.apk ]]; then
+              BASE_APK="$f"
+            elif [[ "$low" == *vi*.apk ]]; then
+              VI_APK="$f"
+            fi
+          done < <(find input -maxdepth 2 -type f -iname '*.apk' -print0 | sort -z)
+
+          if [ -z "$VI_APK" ]; then
+            CANDIDATES=()
+            while IFS= read -r -d '' f; do
+              low=$(echo "$(basename "$f")" | tr '[:upper:]' '[:lower:]')
+              if [[ "$low" != *base*.apk ]]; then
+                CANDIDATES+=("$f")
+              fi
+            done < <(find input -maxdepth 2 -type f -iname '*.apk' -print0 | sort -z)
+            if [ "${#CANDIDATES[@]}" -eq 1 ]; then
+              VI_APK="${CANDIDATES[0]}"
+            fi
+          fi
+
+          echo "Detected VI_APK: ${VI_APK:-<none>}"
+          echo "Detected BASE_APK: ${BASE_APK:-<none>}"
+
+          VI_RES_DIR=""
+          BASE_RES_DIR=""
+          TARGET_PKG="${{ steps.cfg.outputs.TARGET_PACKAGE }}"
+          APP_VER="unknown"
+
+          if [ -n "$VI_APK" ]; then
+            "${{ steps.tools.outputs.APKTOOL_BIN }}" d -s -f "$VI_APK" -o build/vi_decoded
+            VI_RES_DIR="build/vi_decoded/res"
+            if [ -f build/vi_decoded/AndroidManifest.xml ]; then
+              DETECTED_PKG=$(python3 -c 'import xml.etree.ElementTree as ET; r=ET.parse("build/vi_decoded/AndroidManifest.xml").getroot(); print(r.attrib.get("package",""))' || true)
+              if [ -n "$DETECTED_PKG" ]; then
+                echo "Auto-detected target package from VI_APK: $DETECTED_PKG"
+                TARGET_PKG="$DETECTED_PKG"
+              fi
+            fi
+          fi
+
+          if [ -n "$BASE_APK" ]; then
+            "${{ steps.tools.outputs.APKTOOL_BIN }}" d -s -f "$BASE_APK" -o build/base_decoded
+            BASE_RES_DIR="build/base_decoded/res"
+            if [ -f build/base_decoded/apktool.yml ]; then
+              APP_VER=$(grep -E '^\s*versionName:' build/base_decoded/apktool.yml | head -n1 | sed -E "s/.*versionName:\s*'?([^']+)'?.*/\1/" || echo "unknown")
+            fi
+          fi
+
+          {
+            echo "VI_APK=${VI_APK:-}"
+            echo "BASE_APK=${BASE_APK:-}"
+            echo "VI_RES_DIR=$VI_RES_DIR"
+            echo "BASE_RES_DIR=$BASE_RES_DIR"
+            echo "TARGET_PKG=$TARGET_PKG"
+            echo "APP_VER=$APP_VER"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Process, sanitize & merge strings
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [ "${{ steps.cfg.outputs.INCLUDE_LIB_STRINGS }}" = "true" ]; then
+            EXTRA_ARGS+=("--include-libs")
+          fi
+          python3 scripts/process_resources.py \
+            --vi-res-dir "${{ steps.decode.outputs.VI_RES_DIR }}" \
+            --base-res-dir "${{ steps.decode.outputs.BASE_RES_DIR }}" \
+            --override-dir "override/values-vi" \
+            --out-res-dir "build/rro-src/res" \
+            --out-locale "${{ steps.cfg.outputs.TARGET_LOCALE }}" \
+            --mode "${{ steps.cfg.outputs.BUILD_MODE }}" \
+            --export-dir "dist" \
+            "${EXTRA_ARGS[@]}"
+
+      - name: Render AndroidManifest & APatch module metadata
+        shell: bash
+        env:
+          TARGET_PKG: ${{ steps.decode.outputs.TARGET_PKG }}
+          OVERLAY_PKG: ${{ steps.cfg.outputs.OVERLAY_PACKAGE }}
+          OVERLAY_LABEL: ${{ steps.cfg.outputs.OVERLAY_LABEL }}
+          VERSION_NAME: ${{ steps.cfg.outputs.VERSION_NAME }}
+          VERSION_CODE: ${{ steps.cfg.outputs.VERSION_CODE }}
+          MIN_SDK: ${{ steps.cfg.outputs.MIN_SDK }}
+          TARGET_SDK: ${{ steps.cfg.outputs.TARGET_SDK }}
+          IS_STATIC: ${{ steps.cfg.outputs.IS_STATIC }}
+          OVERLAY_PRIORITY: ${{ steps.cfg.outputs.OVERLAY_PRIORITY }}
+          MODULE_ID: ${{ steps.cfg.outputs.MODULE_ID }}
+          MODULE_NAME: ${{ steps.cfg.outputs.MODULE_NAME }}
+          MODULE_AUTHOR: ${{ steps.cfg.outputs.MODULE_AUTHOR }}
+          MODULE_DESC: ${{ steps.cfg.outputs.MODULE_DESC }}
+          BUILD_MODE: ${{ steps.cfg.outputs.BUILD_MODE }}
+          TARGET_LOCALE: ${{ steps.cfg.outputs.TARGET_LOCALE }}
+        run: |
+          set -euo pipefail
+          python3 scripts/render_templates.py
+          cat build/rro-src/AndroidManifest.xml
+
+      - name: Compile, zipalign, sign RRO APK & package APatch module ZIP
+        id: pkg
+        shell: bash
+        env:
+          RRO_KEYSTORE_B64: ${{ secrets.RRO_KEYSTORE_B64 }}
+          RRO_KEYSTORE_PASS: ${{ secrets.RRO_KEYSTORE_PASS }}
+          RRO_KEY_ALIAS: ${{ secrets.RRO_KEY_ALIAS }}
+          RRO_KEY_PASS: ${{ secrets.RRO_KEY_PASS }}
+        run: |
+          set -euo pipefail
+          BT_DIR="${{ steps.tools.outputs.BT_DIR }}"
+          ANDROID_JAR="${{ steps.tools.outputs.ANDROID_JAR }}"
+          APK_NAME="${{ steps.cfg.outputs.OVERLAY_APK_NAME }}"
+          ZIP_NAME="${{ steps.cfg.outputs.MODULE_ZIP_PREFIX }}-${{ steps.cfg.outputs.VERSION_NAME }}.zip"
+
+          "$BT_DIR/aapt2" compile --dir build/rro-src/res -o build/compiled_res.zip
+          "$BT_DIR/aapt2" link -o build/unsigned.apk \
+            -I "$ANDROID_JAR" \
+            --manifest build/rro-src/AndroidManifest.xml \
+            --auto-add-overlay \
+            -0 arsc \
+            build/compiled_res.zip
+
+          "$BT_DIR/zipalign" -p -f 4 build/unsigned.apk build/aligned.apk
+
+          if [ -n "${RRO_KEYSTORE_B64:-}" ]; then
+            echo "Using persistent keystore from GitHub Secrets..."
+            echo "$RRO_KEYSTORE_B64" | base64 -d > build/release.keystore
+            KS_FILE="build/release.keystore"
+            KS_PASS="${RRO_KEYSTORE_PASS}"
+            KEY_ALIAS="${RRO_KEY_ALIAS}"
+            KEY_PASS="${RRO_KEY_PASS}"
+          else
+            echo "No RRO_KEYSTORE_B64 secret found -> generating temporary keystore..."
+            keytool -genkeypair -keystore build/auto.keystore -storepass android \
+              -alias rrokey -keypass android -keyalg RSA -keysize 2048 \
+              -validity 10000 -dname "CN=NotifyXiaomiViRRO"
+            KS_FILE="build/auto.keystore"
+            KS_PASS="android"
+            KEY_ALIAS="rrokey"
+            KEY_PASS="android"
+          fi
+
+          "$BT_DIR/apksigner" sign \
+            --ks "$KS_FILE" \
+            --ks-pass "pass:$KS_PASS" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --key-pass "pass:$KEY_PASS" \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "dist/$APK_NAME" \
+            build/aligned.apk
+
+          "$BT_DIR/apksigner" verify --print-certs "dist/$APK_NAME"
+
+          mkdir -p build/module/system/product/overlay
+          cp "dist/$APK_NAME" "build/module/system/product/overlay/$APK_NAME"
+          chmod 0755 build/module/customize.sh build/module/service.sh build/module/action.sh
+          chmod 0644 build/module/module.prop "build/module/system/product/overlay/$APK_NAME"
+
+          (cd build/module && zip -r9 "../../dist/$ZIP_NAME" ./*)
+          echo "ZIP_NAME=$ZIP_NAME" >> "$GITHUB_OUTPUT"
+          echo "APK_NAME=$APK_NAME" >> "$GITHUB_OUTPUT"
+          ls -lh dist/
+
+      - name: Generate Release Notes & checksums
+        shell: bash
+        env:
+          APK_NAME: ${{ steps.pkg.outputs.APK_NAME }}
+          ZIP_NAME: ${{ steps.pkg.outputs.ZIP_NAME }}
+          VERSION_NAME: ${{ steps.cfg.outputs.VERSION_NAME }}
+          TARGET_PKG: ${{ steps.decode.outputs.TARGET_PKG }}
+          OVERLAY_PKG: ${{ steps.cfg.outputs.OVERLAY_PACKAGE }}
+          APP_VER: ${{ steps.decode.outputs.APP_VER }}
+          VI_APK: ${{ steps.decode.outputs.VI_APK }}
+        run: |
+          set -euo pipefail
+          python3 scripts/make_release_notes.py
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: notify-vi-rro-${{ steps.cfg.outputs.VERSION_NAME }}
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: steps.cfg.outputs.PUBLISH_REL == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.cfg.outputs.VERSION_NAME }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "Notify Xiaomi Vi RRO $TAG" \
+              --notes-file dist/release_notes.md \
+              --latest
+          fi
