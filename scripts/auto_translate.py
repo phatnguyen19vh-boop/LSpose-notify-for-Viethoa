@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """
 Tự động dịch strings_en_remaining.xml sang tiếng Việt và gộp vào override/values-vi/strings.xml.
-Hỗ trợ 2 chế độ:
-  1) gemini      : Dùng GEMINI_API_KEY (hỗ trợ 1 hoặc nhiều key cách nhau dấu phẩy/xuống dòng).
-                   Tự gọi ListModels (v1beta/models) nếu --model là "auto" hoặc gặp HTTP 404,
-                   in rõ nội dung lỗi HTTP và tự xoay key khi gặp 429/503.
-  2) google_free : Dùng endpoint Google Translate công khai (dự phòng khi chưa nạp GEMINI_API_KEY).
+Bản v3:
+  - Ưu tiên dịch chuỗi giao diện chính (menu/tab/kết nối/trang chủ/cài đặt ngắn) trước;
+    đẩy đoạn văn dài, bodylab_* và báo cáo PDF xuống cuối để nhanh phủ hết màn hình chính.
+  - Hỗ trợ --skip-prefixes và tăng batch_size mặc định lên 80 (giảm gần một nửa số request).
+  - Lưu file override/values-vi/strings.xml ngay sau mỗi batch thành công (tránh mất dữ liệu nếu timeout).
+  - Tự gọi ListModels (v1beta/models) khi --model là "auto" hoặc gặp HTTP 404.
+  - Hỗ trợ 1 hoặc nhiều GEMINI_API_KEY (tự xoay vòng khi 429/503/403).
 Chỉ dùng thư viện chuẩn Python 3 (không cần pip install).
 """
 
@@ -52,6 +54,90 @@ SKIP_PREFIXES = (
     "library_",
     "localize_url",
     "freemyband_",
+)
+
+# Ưu tiên tuyệt đối các key đang xuất hiện trực tiếp trên Trang chủ và Tab Tính năng / Kết nối
+PRIORITY_EXACT_KEYS = {
+    "connections",
+    "bodylab_title",
+    "external_apps_sync",
+    "externalsync_googlefit_hint",
+    "health_connect",
+    "health_connect_hint",
+    "google_sheets",
+    "main_sync_gsheets_hint",
+    "tasker_locale_plugin_title",
+    "tasker_locale_plugin_hint",
+    "home_assistant",
+    "home_assistant_hint",
+    "pulsoid_hint",
+    "main_export_data_hint_short",
+    "title_interactive_watch_features",
+    "watch_battery_notification_destination_watch",
+    "home_problem_disconnected_title",
+    "home_apps_today_notifications",
+    "home_apps_notifications_filtered_today_short",
+    "home_apps_try_reply",
+    "mifitness_system_hold_warning",
+    "mifitness_system_other_device",
+    "mifitness_keep_watch_paired",
+    "mifitness_uninstall",
+    "dismiss",
+    "add_device",
+    "about",
+    "connected",
+    "disconnected",
+    "connection",
+    "connection_failed",
+}
+
+PRIORITY_PREFIXES = (
+    "app_settings_",
+    "main_",
+    "home_",
+    "settings_",
+    "mifitness_",
+    "notification_",
+    "notifications_",
+    "watch_",
+    "band_",
+    "ble_",
+    "externalsync_",
+    "external_apps_",
+    "health_connect",
+    "tasker_",
+    "pulsoid_",
+    "title_",
+    "maps_",
+    "local_maps_",
+    "call_",
+    "calls_",
+    "button_",
+    "alarm",
+    "authkey_",
+    "auth_key_",
+    "permission_",
+    "privacy_",
+    "purchase_",
+    "device_",
+    "firmware_",
+    "sleep_",
+    "workout",
+    "heart_",
+    "weather_",
+    "trends_",
+    "goals_",
+    "notifyxms_",
+)
+
+LOW_PRIORITY_PREFIXES = (
+    "bodylab_",
+    "achievement_",
+    "glucose_report_",
+    "clinical_report_",
+    "heart_report_pdf_",
+    "activity_report_pdf_",
+    "workouts_pdf_",
 )
 
 PLACEHOLDER_RE = re.compile(r"(?:%%|%(?:\d+\$)?[-+#0,(]*\d*(?:\.\d+)?[sdifoxXeEgGcbaAhH])")
@@ -105,6 +191,20 @@ def should_skip(key: str, val: str) -> bool:
     return False
 
 
+def item_priority_key(item):
+    k, v, _ = item
+    ln = len(v)
+    if k in PRIORITY_EXACT_KEYS:
+        return (0, ln, k)
+    if k.startswith(LOW_PRIORITY_PREFIXES):
+        return (4, 0 if ln <= 80 else 1, ln, k)
+    if k.startswith(PRIORITY_PREFIXES):
+        return (1 if ln <= 90 else 2, ln, k)
+    if ln <= 80:
+        return (2, ln, k)
+    return (3, ln, k)
+
+
 def extract_placeholders(text: str):
     return sorted(PLACEHOLDER_RE.findall(text))
 
@@ -148,6 +248,35 @@ def parse_remaining(path: Path):
         formatted_attr = elem.attrib.get("formatted")
         items.append((k, v, formatted_attr))
     return items
+
+
+def append_items_to_override(override_path: Path, items) -> int:
+    if not items:
+        return 0
+    if override_path.exists():
+        raw_override = override_path.read_text(encoding="utf-8")
+    else:
+        override_path.parent.mkdir(parents=True, exist_ok=True)
+        raw_override = '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n</resources>\n'
+
+    new_lines = []
+    for k, v, fmt in items:
+        fmt_attr = ' formatted="false"' if fmt == "false" else ""
+        new_lines.append(f'    <string name="{k}"{fmt_attr}>{android_escape(v)}</string>')
+
+    insert_block = "\n".join(new_lines) + "\n"
+    idx = raw_override.rfind("</resources>")
+    if idx == -1:
+        updated_xml = raw_override.rstrip() + "\n" + insert_block + "</resources>\n"
+    else:
+        prefix = raw_override[:idx]
+        if prefix and not prefix.endswith("\n"):
+            prefix += "\n"
+        updated_xml = prefix + insert_block + raw_override[idx:]
+
+    ET.fromstring(updated_xml)
+    override_path.write_text(updated_xml, encoding="utf-8")
+    return len(items)
 
 
 def parse_api_keys(raw: str):
@@ -270,7 +399,7 @@ def call_gemini_generate(batch, api_key: str, model: str, use_json_mime: bool = 
         "QUY TẮC BẮT BUỘC:\n"
         "1. Chỉ trả về duy nhất 1 JSON object hợp lệ với đúng các key gốc, không thêm markdown ```json.\n"
         "2. Giữ nguyên 100% các placeholder như %s, %d, %1$s, %1$d, %2$s, %%.\n"
-        "3. Giữ nguyên tên riêng như Notify, Xiaomi, Mi Fitness, Zepp, Alexa, Tasker, Google Maps, Strava, GPS, HRV, ECG, SpO2, PAI, PRO.\n\n"
+        "3. Giữ nguyên tên riêng như Notify, Xiaomi, Mi Fitness, Zepp, Alexa, Tasker, Google Maps, Google Fit, Health Connect, Google Sheets, Pulsoid, Home Assistant, Strava, GPS, HRV, ECG, SpO2, PAI, PRO.\n\n"
         + json.dumps(payload_map, ensure_ascii=False)
     )
     url = (
@@ -288,7 +417,7 @@ def call_gemini_generate(batch, api_key: str, model: str, use_json_mime: bool = 
     req = urllib.request.Request(
         url, data=body, headers={"Content-Type": "application/json"}, method="POST"
     )
-    with urllib.request.urlopen(req, timeout=90) as resp:
+    with urllib.request.urlopen(req, timeout=120) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     candidates = data.get("candidates") or []
     if not candidates:
@@ -384,7 +513,7 @@ class GeminiClient:
                         self.key_idx = (self.key_idx + 1) % len(self.api_keys)
                         time.sleep(1.5)
                     else:
-                        time.sleep(min(20, 4 * attempts))
+                        time.sleep(min(25, 5 * attempts))
                     if attempts == max_attempts and len(self.models) > 1:
                         self.models.append(self.models.pop(0))
                     continue
@@ -397,7 +526,7 @@ class GeminiClient:
                 raise RuntimeError(last_err)
             except (json.JSONDecodeError, ValueError) as exc:
                 last_err = f"[{model} | {key_label}] JSON error: {exc}"
-                if len(batch) > 10:
+                if len(batch) > 15:
                     mid = len(batch) // 2
                     print(f"[WARN] {last_err} -> splitting batch ({len(batch)} -> {mid}+{len(batch) - mid})", file=sys.stderr)
                     left = self.translate_batch(batch[:mid])
@@ -459,8 +588,11 @@ def main():
     parser.add_argument("--provider", default="auto", choices=["auto", "gemini", "google_free"])
     parser.add_argument("--model", default="auto", help='Model Gemini hoặc "auto" để tự dò từ v1beta/models')
     parser.add_argument("--prefixes", default="", help="Comma-separated key prefixes (empty = all)")
-    parser.add_argument("--max-strings", type=int, default=300)
-    parser.add_argument("--batch-size", type=int, default=40)
+    parser.add_argument("--skip-prefixes", default="", help="Comma-separated key prefixes to skip (vd: bodylab_,achievement_)")
+    parser.add_argument("--priority-ui", action="store_true", default=True, help="Ưu tiên chuỗi giao diện ngắn/chính trước")
+    parser.add_argument("--no-priority-ui", dest="priority_ui", action="store_false")
+    parser.add_argument("--max-strings", type=int, default=1000)
+    parser.add_argument("--batch-size", type=int, default=80)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
@@ -471,19 +603,29 @@ def main():
     candidates = parse_remaining(remaining_path)
 
     prefixes = [p.strip() for p in args.prefixes.split(",") if p.strip()]
-    todo = []
+    skip_prefixes = [p.strip() for p in args.skip_prefixes.split(",") if p.strip()]
+    pool = []
     for k, v, fmt in candidates:
         if k in existing_map:
             continue
         if prefixes and not any(k.startswith(p) for p in prefixes):
             continue
-        todo.append((k, v, fmt))
+        if skip_prefixes and any(k.startswith(p) for p in skip_prefixes):
+            continue
+        pool.append((k, v, fmt))
 
-    if args.max_strings > 0:
-        todo = todo[: args.max_strings]
+    if args.priority_ui:
+        pool.sort(key=item_priority_key)
+
+    total_pool = len(pool)
+    todo = pool[: args.max_strings] if args.max_strings > 0 else pool
 
     print(f"[INFO] Existing override keys: {len(existing_map)}")
-    print(f"[INFO] Eligible remaining keys to translate: {len(todo)}")
+    print(f"[INFO] Total eligible keys matching filter: {total_pool}")
+    print(f"[INFO] Selected for this run: {len(todo)} (batch_size={args.batch_size}, priority_ui={args.priority_ui})")
+    if todo:
+        sample = ", ".join(k for k, _, _ in todo[:8])
+        print(f"[INFO] First keys queued: {sample}")
 
     if not todo or args.dry_run:
         print("[INFO] Nothing to write (empty or dry-run).")
@@ -507,14 +649,15 @@ def main():
             print(f"[ERROR] {exc}", file=sys.stderr)
             return 1
 
-    translated_items = []
+    total_added = 0
     failed_batches = 0
 
     for i in range(0, len(todo), args.batch_size):
         batch = todo[i : i + args.batch_size]
         batch_no = i // args.batch_size + 1
+        total_batches = (len(todo) + args.batch_size - 1) // args.batch_size
         active_model = client.models[0] if (client and client.models) else "-"
-        print(f"[INFO] Translating batch {batch_no} ({len(batch)} strings, model={active_model})...")
+        print(f"[INFO] Translating batch {batch_no}/{total_batches} ({len(batch)} strings, model={active_model})...")
         try:
             if provider == "gemini":
                 res = client.translate_batch(batch)
@@ -526,45 +669,32 @@ def main():
             print(f"[WARN] Batch {batch_no} failed: {exc}", file=sys.stderr)
             continue
 
+        batch_valid = []
         for k, orig_v, fmt in batch:
+            if k in existing_map:
+                continue
             new_v = res.get(k)
             if not isinstance(new_v, str) or not new_v.strip():
                 continue
             if extract_placeholders(orig_v) != extract_placeholders(new_v):
                 print(f"[WARN] Placeholder mismatch for {k}, skipped.", file=sys.stderr)
                 continue
-            translated_items.append((k, new_v.strip(), fmt))
+            batch_valid.append((k, new_v.strip(), fmt))
+            existing_map[k] = True
 
-    if not translated_items:
+        if batch_valid:
+            added_now = append_items_to_override(override_path, batch_valid)
+            total_added += added_now
+            print(f"[INFO] Saved batch {batch_no}: +{added_now} strings (total added so far: {total_added})")
+
+    if total_added == 0:
         print("[INFO] No valid translations produced.")
         if provider == "gemini" and failed_batches > 0:
             return 1
         return 0
 
-    if override_path.exists():
-        raw_override = override_path.read_text(encoding="utf-8")
-    else:
-        override_path.parent.mkdir(parents=True, exist_ok=True)
-        raw_override = '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n</resources>\n'
-
-    new_lines = []
-    for k, v, fmt in translated_items:
-        fmt_attr = ' formatted="false"' if fmt == "false" else ""
-        new_lines.append(f'    <string name="{k}"{fmt_attr}>{android_escape(v)}</string>')
-
-    insert_block = "\n".join(new_lines) + "\n"
-    idx = raw_override.rfind("</resources>")
-    if idx == -1:
-        updated_xml = raw_override.rstrip() + "\n" + insert_block + "</resources>\n"
-    else:
-        prefix = raw_override[:idx]
-        if prefix and not prefix.endswith("\n"):
-            prefix += "\n"
-        updated_xml = prefix + insert_block + raw_override[idx:]
-
-    ET.fromstring(updated_xml)
-    override_path.write_text(updated_xml, encoding="utf-8")
-    print(f"[OK] Added {len(translated_items)} translated strings to {override_path} (failed batches: {failed_batches})")
+    remaining_after = max(0, total_pool - total_added)
+    print(f"[OK] Added {total_added} translated strings to {override_path} (failed batches: {failed_batches}, approx remaining: {remaining_after})")
     return 0
 
 
