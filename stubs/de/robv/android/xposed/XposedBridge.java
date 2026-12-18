@@ -1,6 +1,7 @@
+package de.robv.android.xposed;
+
 import java.util.Collections;
 import java.util.Set;
-package de.robv.android.xposed;
 
 public final class XposedBridge {
     private XposedBridge() {}
