@@ -1,0 +1,20 @@
+#!/system/bin/sh
+TARGET_PKG="__TARGET_PKG__"
+OVERLAY_PKG="__OVERLAY_PKG__"
+LOG_FILE="/data/local/tmp/__MODULE_ID__.log"
+
+{
+  echo "=== [$(date '+%Y-%m-%d %H:%M:%S')] Boot hook started ==="
+  while [ "$(getprop sys.boot_completed)" != "1" ]; do
+    sleep 2
+  done
+  sleep 5
+
+  if pm path "$TARGET_PKG" >/dev/null 2>&1; then
+    echo "Target app found: $TARGET_PKG"
+    cmd overlay enable --user 0 "$OVERLAY_PKG" 2>&1 || true
+    cmd overlay list "$TARGET_PKG" 2>&1 || true
+  else
+    echo "Target app NOT installed yet: $TARGET_PKG"
+  fi
+} > "$LOG_FILE" 2>&1
