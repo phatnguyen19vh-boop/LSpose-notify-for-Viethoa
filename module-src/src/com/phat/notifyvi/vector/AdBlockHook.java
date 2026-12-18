@@ -62,7 +62,34 @@ public class AdBlockHook implements IXposedHookLoadPackage {
                     + "footer_ad|bottom_ad|ads_layout|ads_wrapper|ad_unit|ad_root)(_|$)"
     );
 
-    private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
+    private static volatile Handler sMainHandler;
+
+    private static Handler getMainHandler() {
+        Handler h = sMainHandler;
+        if (h == null) {
+            Looper mainLooper = Looper.getMainLooper();
+            if (mainLooper != null) {
+                h = new Handler(mainLooper);
+                sMainHandler = h;
+            }
+        }
+        return h;
+    }
+
+    private static void postMain(Runnable r) {
+        postMain(r, 0L);
+    }
+
+    private static void postMain(Runnable r, long delayMs) {
+        Handler h = getMainHandler();
+        if (h != null) {
+            if (delayMs > 0L) {
+                h.postDelayed(r, delayMs);
+            } else {
+                h.post(r);
+            }
+        }
+    }
     private static final Set<String> LOGGED_KEYS =
             Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
     // Chỉ truy cập trên Main Thread.
@@ -209,13 +236,13 @@ public class AdBlockHook implements IXposedHookLoadPackage {
                                 }
                                 Activity activity = (Activity) param.thisObject;
                                 final WeakReference<Activity> ref = new WeakReference<Activity>(activity);
-                                MAIN_HANDLER.postDelayed(new Runnable() {
+                                postMain(new Runnable() {
                                     @Override
                                     public void run() {
                                         scanActivity(ref.get());
                                     }
                                 }, 150L);
-                                MAIN_HANDLER.postDelayed(new Runnable() {
+                                postMain(new Runnable() {
                                     @Override
                                     public void run() {
                                         scanActivity(ref.get());
@@ -290,7 +317,7 @@ public class AdBlockHook implements IXposedHookLoadPackage {
             collapseAdAndWrapper(view, reason);
         } else {
             final WeakReference<View> ref = new WeakReference<View>(view);
-            MAIN_HANDLER.post(new Runnable() {
+            postMain(new Runnable() {
                 @Override
                 public void run() {
                     View v = ref.get();
@@ -349,7 +376,7 @@ public class AdBlockHook implements IXposedHookLoadPackage {
             public void onLayoutChange(final View v, int left, int top, int right, int bottom,
                                        int oldLeft, int oldTop, int oldRight, int oldBottom) {
                 if (v.getVisibility() != View.GONE) {
-                    MAIN_HANDLER.post(new Runnable() {
+                    postMain(new Runnable() {
                         @Override
                         public void run() {
                             if (v.getVisibility() != View.GONE) {
