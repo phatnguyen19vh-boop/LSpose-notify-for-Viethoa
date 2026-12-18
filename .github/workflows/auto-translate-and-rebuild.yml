@@ -1,0 +1,102 @@
+name: Auto Translate EN & Rebuild Vector APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      provider:
+        description: "Nguồn dịch (auto = ưu tiên GEMINI_API_KEY, không có thì dùng google_free)"
+        required: true
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - gemini
+          - google_free
+      gemini_model:
+        description: "Model Gemini (khi dùng GEMINI_API_KEY)"
+        required: false
+        default: "gemini-2.5-flash"
+        type: string
+      prefixes:
+        description: "Lọc nhóm key cần dịch (vd: app_settings_,settings_,home_ — để trống = dịch tất cả)"
+        required: false
+        default: "app_settings_,settings_,home_,main_tab_,maps_,local_maps_"
+        type: string
+      max_strings:
+        description: "Số chuỗi dịch tối đa mỗi lượt chạy (0 = dịch hết)"
+        required: true
+        default: "300"
+        type: string
+      trigger_build:
+        description: "Tự động chạy lại workflow Build Vector APK sau khi dịch xong"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  translate-and-rebuild:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GH_PAT || github.token }}
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Download strings_en_remaining.xml from latest Release
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || github.token }}
+        run: |
+          mkdir -p /tmp/auto_translate
+          gh release download \
+            --pattern "strings_en_remaining.xml" \
+            --dir /tmp/auto_translate \
+            --clobber
+          ls -lh /tmp/auto_translate/strings_en_remaining.xml
+
+      - name: Auto translate & merge into override/values-vi/strings.xml
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          python3 scripts/auto_translate.py \
+            --remaining /tmp/auto_translate/strings_en_remaining.xml \
+            --override override/values-vi/strings.xml \
+            --provider "${{ inputs.provider }}" \
+            --model "${{ inputs.gemini_model }}" \
+            --prefixes "${{ inputs.prefixes }}" \
+            --max-strings "${{ inputs.max_strings }}"
+
+      - name: Commit updated override/values-vi/strings.xml
+        id: commit_step
+        run: |
+          if git diff --quiet override/values-vi/strings.xml; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Không có dòng dịch mới nào để commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add override/values-vi/strings.xml
+          git commit -m "chore(i18n): auto-translate strings_en_remaining into override/values-vi/strings.xml"
+          git push origin HEAD
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Trigger Build Vector APK workflow (requires GH_PAT secret if auto-triggering)
+        if: inputs.trigger_build == true && steps.commit_step.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || github.token }}
+        run: |
+          if [ -n "${{ secrets.GH_PAT }}" ]; then
+            echo "GH_PAT đã cấu hình -> push vừa rồi hoặc lệnh sau sẽ kích hoạt build APK + ký Keystore."
+            gh workflow run build-vector-release.yml --ref "${{ github.ref_name }}" || true
+          else
+            echo "::notice::Đã commit bản dịch mới. Để tự động kích hoạt build-vector-release.yml không cần bấm tay, hãy nạp thêm Secret GH_PAT (hoặc vào tab 2 bấm Chạy Workflow build-vector-release.yml)."
+          fi
