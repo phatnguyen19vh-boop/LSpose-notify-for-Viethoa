@@ -1,3 +1,5 @@
+import java.util.Collections;
+import java.util.Set;
 package de.robv.android.xposed;
 
 public final class XposedBridge {
@@ -6,4 +8,11 @@ public final class XposedBridge {
     public static synchronized void log(String text) {}
 
     public static synchronized void log(Throwable t) {}
+    public static Set<XC_MethodHook.Unhook> hookAllMethods(Class<?> hookClass, String methodName, XC_MethodHook callback) {
+    return Collections.<XC_MethodHook.Unhook>emptySet();
+}
+
+public static Set<XC_MethodHook.Unhook> hookAllConstructors(Class<?> hookClass, XC_MethodHook callback) {
+    return Collections.<XC_MethodHook.Unhook>emptySet();
+}
 }
