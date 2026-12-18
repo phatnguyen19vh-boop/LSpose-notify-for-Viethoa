@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8" ?> 
+- <resources>
+- <!--         Đặt các dòng đại ca muốn sửa hoặc dịch bổ sung vào đây.
+        Các key trong file này sẽ LUÔN GHI ĐÈ lên chuỗi lấy từ input/split_config.vi.apk.
+        Giữ nguyên các biến định dạng như %s, %d, %1$s, %2$d, %% và thẻ HTML (<b>...</b>) nếu có.
+
+        Ví dụ thật từ com.mc.xiaomi1 (bỏ dấu comment bên ngoài khi dùng):
+
+        <string name="maps_round_about_1_left">Vào vòng xuyến, rẽ trái lối ra thứ 1</string>
+        <string name="maps_round_about_6_right">Vào vòng xuyến, rẽ phải lối ra thứ 6</string>
+        <string name="maps_round_about_7_left">Vào vòng xuyến, rẽ trái lối ra thứ 7</string>
+        <string name="maps_round_about_7_right">Vào vòng xuyến, rẽ phải lối ra thứ 7</string>
+        <string name="maps_round_about_8_left">Vào vòng xuyến, rẽ trái lối ra thứ 8</string>
+        <string name="maps_sharp_left">Rẽ gắt bên trái</string>
+        <string name="maps_sharp_right">Rẽ gắt bên phải</string>
+        <string name="button_action_band_notif_clear_all">Xóa toàn bộ thông báo trên vòng đeo</string>
+        <string name="workout_muscles_abdominals">Cơ bụng</string>
+        <string name="workout_muscles_biceps">Cơ tay trước</string>
+    
+  --> 
+  </resources>
