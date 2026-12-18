@@ -1,0 +1,352 @@
+name: Build Vector APK Module & Release
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'input/**'
+      - 'override/**'
+      - 'config/**'
+      - 'module-src/**'
+      - 'stubs/**'
+      - 'scripts/**'
+      - '.github/workflows/build-vector-release.yml'
+  workflow_dispatch:
+    inputs:
+      build_mode:
+        description: 'Che do dong goi (merge_split = gop APK input + override; override_only = chi override)'
+        required: true
+        type: choice
+        default: merge_split
+        options:
+          - merge_split
+          - override_only
+      locale_filter:
+        description: 'Bo loc ngon ngu khi hook (vi = chi khi app de tieng Viet; all = ep tieng Viet moi luc)'
+        required: true
+        type: choice
+        default: vi
+        options:
+          - vi
+          - all
+      version_tag:
+        description: 'Tag phien ban tuy chon (de trong de tu sinh theo ngay + run number)'
+        required: false
+        type: string
+        default: ''
+      publish_release:
+        description: 'Day thang len GitHub Releases'
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-vector-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Load project config
+        id: cfg
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -a
+          source config/project.env
+          set +a
+
+          BUILD_MODE="${{ github.event.inputs.build_mode }}"
+          if [ -z "$BUILD_MODE" ]; then BUILD_MODE="$DEFAULT_BUILD_MODE"; fi
+
+          LOCALE_FILTER="${{ github.event.inputs.locale_filter }}"
+          if [ -z "$LOCALE_FILTER" ]; then LOCALE_FILTER="$DEFAULT_LOCALE_FILTER"; fi
+
+          USER_TAG="${{ github.event.inputs.version_tag }}"
+          if [ -n "$USER_TAG" ]; then
+            VERSION_NAME="$USER_TAG"
+          else
+            VERSION_NAME="v$(date -u +%Y.%m.%d)-r${{ github.run_number }}"
+          fi
+
+          PUBLISH_REL="${{ github.event.inputs.publish_release }}"
+          if [ -z "$PUBLISH_REL" ]; then PUBLISH_REL="true"; fi
+
+          {
+            echo "TARGET_PACKAGE=$TARGET_PACKAGE"
+            echo "MODULE_PACKAGE=$MODULE_PACKAGE"
+            echo "MODULE_APK_PREFIX=$MODULE_APK_PREFIX"
+            echo "MODULE_NAME=$MODULE_NAME"
+            echo "MODULE_DESC=$MODULE_DESC"
+            echo "LANG_APK_FILE=$LANG_APK_FILE"
+            echo "BASE_APK_FILE=$BASE_APK_FILE"
+            echo "DEBUG_LOG=$DEBUG_LOG"
+            echo "MIN_SDK=$MIN_SDK"
+            echo "TARGET_SDK=$TARGET_SDK"
+            echo "INCLUDE_LIB_STRINGS=$INCLUDE_LIB_STRINGS"
+            echo "BUILD_MODE=$BUILD_MODE"
+            echo "LOCALE_FILTER=$LOCALE_FILTER"
+            echo "VERSION_NAME=$VERSION_NAME"
+            echo "VERSION_CODE=${{ github.run_number }}"
+            echo "PUBLISH_REL=$PUBLISH_REL"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Locate Android SDK & install Apktool
+        id: tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BT_DIR=$(ls -d "$SDK"/build-tools/* | sort -V | tail -n1)
+          ANDROID_JAR=$(ls "$SDK"/platforms/android-*/android.jar | sort -V | tail -n1)
+          if [ -z "$BT_DIR" ] || [ -z "$ANDROID_JAR" ]; then
+            echo "::error::Khong tim thay build-tools hoac android.jar trong $SDK"
+            exit 1
+          fi
+          echo "Build tools: $BT_DIR"
+          echo "Android JAR: $ANDROID_JAR"
+
+          APKTOOL_JAR="$RUNNER_TEMP/apktool.jar"
+          DL_URL=$(curl -fsSL https://api.github.com/repos/iBotPeaches/Apktool/releases/latest \
+            | jq -r '.assets[] | select(.name | test("^apktool_.*\\.jar$")) | .browser_download_url' | head -n1 || true)
+
+          if [ -n "$DL_URL" ] && curl -fsSL -L "$DL_URL" -o "$APKTOOL_JAR"; then
+            printf '#!/usr/bin/env bash\nexec java -jar "%s" "$@"\n' "$APKTOOL_JAR" > "$RUNNER_TEMP/apktool"
+            chmod +x "$RUNNER_TEMP/apktool"
+            APKTOOL_BIN="$RUNNER_TEMP/apktool"
+          else
+            sudo apt-get update -y
+            sudo apt-get install -y apktool
+            APKTOOL_BIN=$(command -v apktool)
+          fi
+          echo "Apktool: $($APKTOOL_BIN --version || true)"
+
+          {
+            echo "BT_DIR=$BT_DIR"
+            echo "ANDROID_JAR=$ANDROID_JAR"
+            echo "APKTOOL_BIN=$APKTOOL_BIN"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Decode & auto-classify ANY APKs in input/
+        id: decode
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf build dist
+          mkdir -p build/decoded build/mod-src/assets dist
+
+          MANIFEST_LIST="build/decoded_list.json"
+          python3 -c 'import json, pathlib; pathlib.Path("build/decoded_list.json").write_text("[]\n", encoding="utf-8")'
+
+          IDX=0
+          while IFS= read -r -d '' f; do
+            IDX=$((IDX + 1))
+            OUT_DIR="build/decoded/apk_${IDX}"
+            echo "Decoding #$IDX: $f -> $OUT_DIR"
+            "${{ steps.tools.outputs.APKTOOL_BIN }}" d -s -f "$f" -o "$OUT_DIR"
+            python3 - "$MANIFEST_LIST" "$f" "$OUT_DIR" <<'PYEOF'
+          import json, sys
+          from pathlib import Path
+          p = Path(sys.argv[1])
+          arr = json.loads(p.read_text(encoding="utf-8"))
+          arr.append({"apk_path": sys.argv[2], "dec_dir": sys.argv[3]})
+          p.write_text(json.dumps(arr, ensure_ascii=False, indent=2), encoding="utf-8")
+          PYEOF
+          done < <(find input -maxdepth 2 -type f -iname '*.apk' -print0 | sort -z)
+
+          python3 scripts/classify_apks.py \
+            --manifest-json "$MANIFEST_LIST" \
+            --lang-override "${{ steps.cfg.outputs.LANG_APK_FILE }}" \
+            --base-override "${{ steps.cfg.outputs.BASE_APK_FILE }}" \
+            --default-pkg "${{ steps.cfg.outputs.TARGET_PACKAGE }}" \
+            --out-json build/classified.json
+
+          LANG_APK=$(python3 -c 'import json; print(json.load(open("build/classified.json"))["lang_apk"])')
+          LANG_RES_DIR=$(python3 -c 'import json; print(json.load(open("build/classified.json"))["lang_res_dir"])')
+          BASE_APK=$(python3 -c 'import json; print(json.load(open("build/classified.json"))["base_apk"])')
+          BASE_RES_DIR=$(python3 -c 'import json; print(json.load(open("build/classified.json"))["base_res_dir"])')
+          TARGET_PKG=$(python3 -c 'import json; print(json.load(open("build/classified.json"))["target_package"])')
+          APP_VER=$(python3 -c 'import json; print(json.load(open("build/classified.json"))["app_version"])')
+
+          {
+            echo "LANG_APK=$LANG_APK"
+            echo "LANG_RES_DIR=$LANG_RES_DIR"
+            echo "BASE_APK=$BASE_APK"
+            echo "BASE_RES_DIR=$BASE_RES_DIR"
+            echo "TARGET_PKG=$TARGET_PKG"
+            echo "APP_VER=$APP_VER"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Convert resources to Vector JSON assets & export EN report
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [ "${{ steps.cfg.outputs.INCLUDE_LIB_STRINGS }}" = "true" ]; then
+            EXTRA_ARGS+=("--include-libs")
+          fi
+          if [ "${{ steps.cfg.outputs.DEBUG_LOG }}" = "true" ]; then
+            EXTRA_ARGS+=("--debug-log")
+          fi
+          python3 scripts/process_resources.py \
+            --lang-res-dir "${{ steps.decode.outputs.LANG_RES_DIR }}" \
+            --base-res-dir "${{ steps.decode.outputs.BASE_RES_DIR }}" \
+            --override-dir "override/values-vi" \
+            --out-assets-dir "build/mod-src/assets" \
+            --export-dir "dist" \
+            --target-package "${{ steps.decode.outputs.TARGET_PKG }}" \
+            --locale-filter "${{ steps.cfg.outputs.LOCALE_FILTER }}" \
+            --mode "${{ steps.cfg.outputs.BUILD_MODE }}" \
+            "${EXTRA_ARGS[@]}"
+
+      - name: Render module manifest, xposed_init & resources
+        shell: bash
+        env:
+          TARGET_PKG: ${{ steps.decode.outputs.TARGET_PKG }}
+          MODULE_PKG: ${{ steps.cfg.outputs.MODULE_PACKAGE }}
+          MODULE_NAME: ${{ steps.cfg.outputs.MODULE_NAME }}
+          MODULE_DESC: ${{ steps.cfg.outputs.MODULE_DESC }}
+          VERSION_NAME: ${{ steps.cfg.outputs.VERSION_NAME }}
+          VERSION_CODE: ${{ steps.cfg.outputs.VERSION_CODE }}
+          MIN_SDK: ${{ steps.cfg.outputs.MIN_SDK }}
+          TARGET_SDK: ${{ steps.cfg.outputs.TARGET_SDK }}
+        run: |
+          set -euo pipefail
+          python3 scripts/render_templates.py
+          cat build/mod-src/AndroidManifest.xml
+          cat build/mod-src/res/values/arrays.xml
+
+      - name: Compile Java + DEX, link APK, zipalign & sign v2/v3
+        id: pkg
+        shell: bash
+        env:
+          MOD_KEYSTORE_B64: ${{ secrets.MOD_KEYSTORE_B64 }}
+          MOD_KEYSTORE_PASS: ${{ secrets.MOD_KEYSTORE_PASS }}
+          MOD_KEY_ALIAS: ${{ secrets.MOD_KEY_ALIAS }}
+          MOD_KEY_PASS: ${{ secrets.MOD_KEY_PASS }}
+        run: |
+          set -euo pipefail
+          BT_DIR="${{ steps.tools.outputs.BT_DIR }}"
+          ANDROID_JAR="${{ steps.tools.outputs.ANDROID_JAR }}"
+          MIN_SDK="${{ steps.cfg.outputs.MIN_SDK }}"
+          APK_NAME="${{ steps.cfg.outputs.MODULE_APK_PREFIX }}-${{ steps.cfg.outputs.VERSION_NAME }}.apk"
+
+          mkdir -p build/gen build/stubs-classes build/app-classes build/dex
+
+          # 1) Compile & link resources + assets
+          "$BT_DIR/aapt2" compile --dir build/mod-src/res -o build/compiled_res.zip
+          "$BT_DIR/aapt2" link -o build/unsigned.apk \
+            -I "$ANDROID_JAR" \
+            --manifest build/mod-src/AndroidManifest.xml \
+            -A build/mod-src/assets \
+            --java build/gen \
+            --auto-add-overlay \
+            -0 arsc \
+            build/compiled_res.zip
+
+          # 2) Compile compileOnly Xposed API 82 stubs -> stubs.jar (KHONG dong goi vao dex)
+          javac --release 8 -cp "$ANDROID_JAR" -d build/stubs-classes \
+            $(find stubs -type f -name '*.java')
+          jar cf build/stubs.jar -C build/stubs-classes .
+
+          # 3) Compile MainHook.java (+ R.java) -> app.jar
+          javac --release 8 -encoding UTF-8 \
+            -cp "$ANDROID_JAR:build/stubs.jar" \
+            -d build/app-classes \
+            $(find module-src/src build/gen -type f -name '*.java')
+          jar cf build/app.jar -C build/app-classes .
+
+          # 4) Convert ONLY app.jar to classes.dex using d8
+          "$BT_DIR/d8" --release \
+            --min-api "$MIN_SDK" \
+            --lib "$ANDROID_JAR" \
+            --classpath build/stubs.jar \
+            --output build/dex \
+            build/app.jar
+
+          # 5) Inject classes.dex into unsigned.apk
+          (cd build/dex && zip -j ../unsigned.apk classes.dex)
+
+          # 6) Align 4-byte boundary
+          "$BT_DIR/zipalign" -p -f 4 build/unsigned.apk build/aligned.apk
+
+          # 7) Sign v2 + v3
+          if [ -n "${MOD_KEYSTORE_B64:-}" ]; then
+            echo "Using persistent keystore from GitHub Secrets..."
+            echo "$MOD_KEYSTORE_B64" | base64 -d > build/release.keystore
+            KS_FILE="build/release.keystore"
+            KS_PASS="${MOD_KEYSTORE_PASS}"
+            KEY_ALIAS="${MOD_KEY_ALIAS}"
+            KEY_PASS="${MOD_KEY_PASS}"
+          else
+            echo "No MOD_KEYSTORE_B64 secret found -> generating temporary keystore..."
+            keytool -genkeypair -keystore build/auto.keystore -storepass android \
+              -alias vectorkey -keypass android -keyalg RSA -keysize 2048 \
+              -validity 10000 -dname "CN=NotifyXiaomiViVector"
+            KS_FILE="build/auto.keystore"
+            KS_PASS="android"
+            KEY_ALIAS="vectorkey"
+            KEY_PASS="android"
+          fi
+
+          "$BT_DIR/apksigner" sign \
+            --ks "$KS_FILE" \
+            --ks-pass "pass:$KS_PASS" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --key-pass "pass:$KEY_PASS" \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --v4-signing-enabled false \
+            --out "dist/$APK_NAME" \
+            build/aligned.apk
+
+          "$BT_DIR/apksigner" verify --print-certs "dist/$APK_NAME"
+          echo "APK_NAME=$APK_NAME" >> "$GITHUB_OUTPUT"
+          ls -lh dist/
+
+      - name: Generate Release Notes & checksums
+        shell: bash
+        env:
+          APK_NAME: ${{ steps.pkg.outputs.APK_NAME }}
+          VERSION_NAME: ${{ steps.cfg.outputs.VERSION_NAME }}
+          MODULE_PKG: ${{ steps.cfg.outputs.MODULE_PACKAGE }}
+          APP_VER: ${{ steps.decode.outputs.APP_VER }}
+          LANG_APK: ${{ steps.decode.outputs.LANG_APK }}
+          BASE_APK: ${{ steps.decode.outputs.BASE_APK }}
+        run: |
+          set -euo pipefail
+          python3 scripts/make_release_notes.py
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: notify-vi-vector-${{ steps.cfg.outputs.VERSION_NAME }}
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: steps.cfg.outputs.PUBLISH_REL == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.cfg.outputs.VERSION_NAME }}
+          APK_NAME: ${{ steps.pkg.outputs.APK_NAME }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          FILES=("dist/$APK_NAME" "dist/strings_en_remaining.xml")
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${FILES[@]}" --clobber
+          else
+            gh release create "$TAG" "${FILES[@]}" \
+              --title "Notify Xiaomi Vi (Vector) $TAG" \
+              --notes-file dist/release_notes.md \
+              --latest
+          fi
