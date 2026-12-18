@@ -13,9 +13,9 @@ on:
           - gemini
           - google_free
       gemini_model:
-        description: "Model Gemini (khi dùng GEMINI_API_KEY)"
+        description: "Model Gemini (để auto để tự dò model khả dụng từ v1beta/models)"
         required: false
-        default: "gemini-2.5-flash"
+        default: "auto"
         type: string
       prefixes:
         description: "Lọc nhóm key cần dịch (vd: app_settings_,settings_,home_ — để trống = dịch tất cả)"

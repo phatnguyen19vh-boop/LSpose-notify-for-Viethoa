@@ -2,7 +2,9 @@
 """
 Tự động dịch strings_en_remaining.xml sang tiếng Việt và gộp vào override/values-vi/strings.xml.
 Hỗ trợ 2 chế độ:
-  1) gemini      : Dùng GEMINI_API_KEY (ưu tiên, dịch chuẩn ngữ cảnh đồng hồ/Android).
+  1) gemini      : Dùng GEMINI_API_KEY (hỗ trợ 1 hoặc nhiều key cách nhau dấu phẩy/xuống dòng).
+                   Tự gọi ListModels (v1beta/models) nếu --model là "auto" hoặc gặp HTTP 404,
+                   in rõ nội dung lỗi HTTP và tự xoay key khi gặp 429/503.
   2) google_free : Dùng endpoint Google Translate công khai (dự phòng khi chưa nạp GEMINI_API_KEY).
 Chỉ dùng thư viện chuẩn Python 3 (không cần pip install).
 """
@@ -52,8 +54,36 @@ SKIP_PREFIXES = (
     "freemyband_",
 )
 
-PLACEHOLDER_RE = re.compile(r"%(?:\d+\$)?[-+# 0,(]*\d*(?:\.\d+)?[a-zA-Z%]")
+PLACEHOLDER_RE = re.compile(r"(?:%%|%(?:\d+\$)?[-+#0,(]*\d*(?:\.\d+)?[sdifoxXeEgGcbaAhH])")
 URL_ONLY_RE = re.compile(r"^https?://\S+$", re.I)
+
+EXCLUDED_MODEL_TOKENS = (
+    "embedding",
+    "imagen",
+    "veo",
+    "aqa",
+    "tts",
+    "audio",
+    "image",
+    "whisper",
+    "music",
+    "lyria",
+    "robotics",
+    "computer-use",
+    "deep-research",
+    "nano-banana",
+    "native-audio",
+    "dialog",
+    "live",
+    "gemma",
+    "learnlm",
+    "transcribe",
+    "customtools",
+    "bisect",
+    "exp",
+)
+
+API_BASE = "https://generativelanguage.googleapis.com/v1beta"
 
 
 def should_skip(key: str, val: str) -> bool:
@@ -70,7 +100,6 @@ def should_skip(key: str, val: str) -> bool:
         return True
     if len(v) <= 2 and not v.isalpha():
         return True
-    # Bỏ qua chuỗi có thẻ HTML/xliff phức tạp nếu muốn an toàn tuyệt đối
     if "<a href=" in v:
         return True
     return False
@@ -82,12 +111,10 @@ def extract_placeholders(text: str):
 
 def android_escape(val: str) -> str:
     s = val.strip()
-    # Bỏ dấu ngoặc kép bọc ngoài kiểu Android raw string nếu có
     if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
         s = s[1:-1]
     s = xml_escape(s)
-    # Escape dấu nháy đơn chưa được escape
-    s = re.sub(r"(?<!\\)'", r"\\'", s)
+    s = re.sub(r"(?<!\\)'", r"\'", s)
     s = s.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\n")
     return s
 
@@ -113,7 +140,6 @@ def parse_remaining(path: Path):
     items = []
     for elem in root.findall("string"):
         k = elem.attrib.get("name", "")
-        # Bỏ qua thẻ chứa phần tử con phức tạp như <xliff:g> để tránh vỡ cấu trúc
         if len(list(elem)) > 0:
             continue
         v = (elem.text or "").strip()
@@ -124,7 +150,119 @@ def parse_remaining(path: Path):
     return items
 
 
-def translate_batch_gemini(batch, api_key: str, model: str) -> dict:
+def parse_api_keys(raw: str):
+    seen = set()
+    keys = []
+    for token in re.split(r"[,;\s]+", raw or ""):
+        t = token.strip()
+        if t and t not in seen:
+            seen.add(t)
+            keys.append(t)
+    return keys
+
+
+def normalize_model_name(name: str) -> str:
+    m = (name or "").strip()
+    if m.startswith("models/"):
+        m = m[len("models/"):]
+    return m
+
+
+def read_http_error_detail(exc: urllib.error.HTTPError) -> str:
+    try:
+        body = exc.read().decode("utf-8", errors="replace").strip()
+    except Exception:
+        return f"HTTP {exc.code}: {exc.reason}"
+    msg = body
+    try:
+        parsed = json.loads(body)
+        if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict):
+            err = parsed["error"]
+            status = err.get("status", "")
+            em = err.get("message", "")
+            msg = f"{status}: {em}" if status else (em or body)
+    except Exception:
+        pass
+    msg = re.sub(r"AIza[0-9A-Za-z_\-]{20,}", "[REDACTED]", msg)
+    if len(msg) > 300:
+        msg = msg[:300] + "..."
+    return f"HTTP {exc.code} ({exc.reason}) - {msg}"
+
+
+def model_rank_key(model_name: str):
+    low = model_name.lower()
+    is_lite = "lite" in low or "8b" in low
+    is_flash = "flash" in low
+    is_pro = "pro" in low
+    is_preview = "preview" in low or "rc" in low
+    is_dated = bool(re.search(r"-\d{3}$|-\d{2}-\d{2}$|-\d{4}$", low))
+
+    if is_flash and not is_lite and not is_preview:
+        tier = 0
+    elif is_flash and not is_lite and is_preview:
+        tier = 1
+    elif is_flash and is_lite and not is_preview:
+        tier = 2
+    elif is_flash and is_lite:
+        tier = 3
+    elif is_pro and not is_preview:
+        tier = 4
+    elif is_pro:
+        tier = 5
+    else:
+        tier = 6
+
+    ver_m = re.match(r"^gemini-(\d+)(?:\.(\d+))?(?:-|$)", low)
+    if ver_m:
+        major = int(ver_m.group(1))
+        minor = int(ver_m.group(2) or 0)
+    else:
+        major, minor = (0, 0)
+
+    return (tier, -major, -minor, 1 if is_dated else 0, 1 if is_preview else 0, model_name)
+
+
+def discover_gemini_models(api_key: str):
+    url = f"{API_BASE}/models?pageSize=100&key={urllib.parse.quote(api_key)}"
+    req = urllib.request.Request(url, method="GET")
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+
+    candidates = []
+    for entry in data.get("models", []):
+        methods = entry.get("supportedGenerationMethods") or []
+        if "generateContent" not in methods:
+            continue
+        name = normalize_model_name(entry.get("name", ""))
+        low = name.lower()
+        if not low.startswith("gemini-"):
+            continue
+        if any(tok in low for tok in EXCLUDED_MODEL_TOKENS):
+            continue
+        candidates.append(name)
+
+    candidates.sort(key=model_rank_key)
+    return candidates
+
+
+def parse_json_object(text: str) -> dict:
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.S).strip()
+    try:
+        obj = json.loads(cleaned)
+    except json.JSONDecodeError:
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start == -1 or end == -1 or end <= start:
+            raise
+        obj = json.loads(cleaned[start : end + 1])
+    if not isinstance(obj, dict):
+        raise ValueError("Gemini did not return a JSON object")
+    return obj
+
+
+def call_gemini_generate(batch, api_key: str, model: str, use_json_mime: bool = True) -> dict:
     payload_map = {k: v for k, v, _ in batch}
     prompt = (
         "Bạn là chuyên gia Việt hóa ứng dụng Android smartwatch (Notify for Xiaomi). "
@@ -136,32 +274,148 @@ def translate_batch_gemini(batch, api_key: str, model: str) -> dict:
         + json.dumps(payload_map, ensure_ascii=False)
     )
     url = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{urllib.parse.quote(model)}:generateContent?key={urllib.parse.quote(api_key)}"
+        f"{API_BASE}/models/"
+        f"{urllib.parse.quote(model, safe='')}:generateContent?key={urllib.parse.quote(api_key)}"
     )
+    gen_cfg = {"temperature": 0.2}
+    if use_json_mime:
+        gen_cfg["responseMimeType"] = "application/json"
+
     body = json.dumps({
         "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "temperature": 0.2,
-            "responseMimeType": "application/json",
-        },
+        "generationConfig": gen_cfg,
     }).encode("utf-8")
     req = urllib.request.Request(
         url, data=body, headers={"Content-Type": "application/json"}, method="POST"
     )
     with urllib.request.urlopen(req, timeout=90) as resp:
         data = json.loads(resp.read().decode("utf-8"))
-    text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.S).strip()
-    result = json.loads(text)
-    if not isinstance(result, dict):
-        raise ValueError("Gemini did not return a JSON object")
-    return result
+    candidates = data.get("candidates") or []
+    if not candidates:
+        raise ValueError(f"Empty candidates from {model}: {str(data)[:200]}")
+    parts = candidates[0].get("content", {}).get("parts") or []
+    text = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
+    if not text:
+        raise ValueError(f"Empty text response from {model}")
+    return parse_json_object(text)
+
+
+class GeminiClient:
+    def __init__(self, api_keys, requested_model: str):
+        self.api_keys = api_keys
+        self.key_idx = 0
+        self.models = []
+        self.discovered = False
+        self.bad_models = set()
+
+        norm = normalize_model_name(requested_model)
+        if norm and norm.lower() != "auto":
+            self.models = [norm]
+        else:
+            self._discover(initial=True)
+
+    def _discover(self, initial: bool = False):
+        if self.discovered:
+            return
+        self.discovered = True
+        last_err = None
+        for idx in range(len(self.api_keys)):
+            key = self.api_keys[(self.key_idx + idx) % len(self.api_keys)]
+            try:
+                found = discover_gemini_models(key)
+                if found:
+                    preview = ", ".join(found[:6])
+                    print(f"[INFO] Discovered {len(found)} Gemini models (top: {preview})")
+                    for m in found:
+                        if m not in self.models and m not in self.bad_models:
+                            self.models.append(m)
+                    return
+                last_err = "ListModels returned no compatible gemini generateContent models"
+            except urllib.error.HTTPError as exc:
+                last_err = read_http_error_detail(exc)
+            except Exception as exc:
+                last_err = str(exc)
+        if initial and not self.models:
+            raise RuntimeError(f"Không lấy được danh sách model từ v1beta/models: {last_err}")
+        if last_err:
+            print(f"[WARN] ListModels failed: {last_err}", file=sys.stderr)
+
+    def translate_batch(self, batch):
+        if not self.models:
+            self._discover()
+        if not self.models:
+            raise RuntimeError("No available Gemini model found.")
+
+        attempts = 0
+        max_attempts = max(6, len(self.api_keys) * 2)
+        last_err = None
+
+        while attempts < max_attempts and self.models:
+            model = self.models[0]
+            key = self.api_keys[self.key_idx]
+            key_label = f"key #{self.key_idx + 1}/{len(self.api_keys)}"
+            attempts += 1
+
+            try:
+                return call_gemini_generate(batch, key, model, use_json_mime=True)
+            except urllib.error.HTTPError as exc:
+                detail = read_http_error_detail(exc)
+                last_err = f"[{model} | {key_label}] {detail}"
+
+                if exc.code == 404:
+                    print(f"[WARN] Model not found/unavailable: {last_err}", file=sys.stderr)
+                    self.bad_models.add(model)
+                    self.models.pop(0)
+                    if not self.models and not self.discovered:
+                        self._discover()
+                    continue
+
+                if exc.code == 400 and "responseMimeType" in detail:
+                    try:
+                        return call_gemini_generate(batch, key, model, use_json_mime=False)
+                    except urllib.error.HTTPError as exc2:
+                        last_err = f"[{model} | {key_label}] {read_http_error_detail(exc2)}"
+                        print(f"[WARN] Fallback without JSON mime failed: {last_err}", file=sys.stderr)
+                        break
+
+                if exc.code in (429, 503):
+                    print(f"[WARN] Rate/overload {last_err}", file=sys.stderr)
+                    if len(self.api_keys) > 1:
+                        self.key_idx = (self.key_idx + 1) % len(self.api_keys)
+                        time.sleep(1.5)
+                    else:
+                        time.sleep(min(20, 4 * attempts))
+                    if attempts == max_attempts and len(self.models) > 1:
+                        self.models.append(self.models.pop(0))
+                    continue
+
+                if exc.code in (401, 403) and len(self.api_keys) > 1:
+                    print(f"[WARN] Auth/quota error {last_err} -> rotating key", file=sys.stderr)
+                    self.key_idx = (self.key_idx + 1) % len(self.api_keys)
+                    continue
+
+                raise RuntimeError(last_err)
+            except (json.JSONDecodeError, ValueError) as exc:
+                last_err = f"[{model} | {key_label}] JSON error: {exc}"
+                if len(batch) > 10:
+                    mid = len(batch) // 2
+                    print(f"[WARN] {last_err} -> splitting batch ({len(batch)} -> {mid}+{len(batch) - mid})", file=sys.stderr)
+                    left = self.translate_batch(batch[:mid])
+                    right = self.translate_batch(batch[mid:])
+                    merged = dict(left)
+                    merged.update(right)
+                    return merged
+                raise RuntimeError(last_err)
+            except Exception as exc:
+                last_err = f"[{model} | {key_label}] {exc}"
+                if len(self.api_keys) > 1:
+                    self.key_idx = (self.key_idx + 1) % len(self.api_keys)
+                time.sleep(2.0)
+
+        raise RuntimeError(last_err or "Gemini batch failed after retries")
 
 
 def translate_one_google_free(text: str) -> str:
-    # Bảo vệ placeholder trước khi gửi Google Translate
     ph_map = {}
 
     def _repl(m):
@@ -203,7 +457,7 @@ def main():
     parser.add_argument("--remaining", required=True, help="Path to strings_en_remaining.xml")
     parser.add_argument("--override", required=True, help="Path to override/values-vi/strings.xml")
     parser.add_argument("--provider", default="auto", choices=["auto", "gemini", "google_free"])
-    parser.add_argument("--model", default="gemini-2.5-flash")
+    parser.add_argument("--model", default="auto", help='Model Gemini hoặc "auto" để tự dò từ v1beta/models')
     parser.add_argument("--prefixes", default="", help="Comma-separated key prefixes (empty = all)")
     parser.add_argument("--max-strings", type=int, default=300)
     parser.add_argument("--batch-size", type=int, default=40)
@@ -235,34 +489,47 @@ def main():
         print("[INFO] Nothing to write (empty or dry-run).")
         return 0
 
-    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    api_keys = parse_api_keys(os.environ.get("GEMINI_API_KEY", ""))
     provider = args.provider
     if provider == "auto":
-        provider = "gemini" if api_key else "google_free"
-    if provider == "gemini" and not api_key:
+        provider = "gemini" if api_keys else "google_free"
+    if provider == "gemini" and not api_keys:
         print("[ERROR] provider=gemini nhưng chưa nạp Secret GEMINI_API_KEY.", file=sys.stderr)
         return 1
 
     print(f"[INFO] Using translation provider: {provider}")
+    client = None
+    if provider == "gemini":
+        print(f"[INFO] Loaded {len(api_keys)} Gemini API key(s). Requested model: {args.model}")
+        try:
+            client = GeminiClient(api_keys, args.model)
+        except Exception as exc:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+            return 1
+
     translated_items = []
+    failed_batches = 0
+
     for i in range(0, len(todo), args.batch_size):
         batch = todo[i : i + args.batch_size]
-        print(f"[INFO] Translating batch {i // args.batch_size + 1} ({len(batch)} strings)...")
+        batch_no = i // args.batch_size + 1
+        active_model = client.models[0] if (client and client.models) else "-"
+        print(f"[INFO] Translating batch {batch_no} ({len(batch)} strings, model={active_model})...")
         try:
             if provider == "gemini":
-                res = translate_batch_gemini(batch, api_key, args.model)
+                res = client.translate_batch(batch)
                 time.sleep(1.0)
             else:
                 res = translate_batch_google_free(batch)
         except Exception as exc:
-            print(f"[WARN] Batch failed: {exc}", file=sys.stderr)
+            failed_batches += 1
+            print(f"[WARN] Batch {batch_no} failed: {exc}", file=sys.stderr)
             continue
 
         for k, orig_v, fmt in batch:
             new_v = res.get(k)
             if not isinstance(new_v, str) or not new_v.strip():
                 continue
-            # Kiểm tra giữ nguyên placeholder
             if extract_placeholders(orig_v) != extract_placeholders(new_v):
                 print(f"[WARN] Placeholder mismatch for {k}, skipped.", file=sys.stderr)
                 continue
@@ -270,9 +537,10 @@ def main():
 
     if not translated_items:
         print("[INFO] No valid translations produced.")
+        if provider == "gemini" and failed_batches > 0:
+            return 1
         return 0
 
-    # Đọc lại file override gốc và chèn trước </resources>
     if override_path.exists():
         raw_override = override_path.read_text(encoding="utf-8")
     else:
@@ -294,10 +562,9 @@ def main():
             prefix += "\n"
         updated_xml = prefix + insert_block + raw_override[idx:]
 
-    # Kiểm tra cú pháp XML tuyệt đối trước khi ghi file
     ET.fromstring(updated_xml)
     override_path.write_text(updated_xml, encoding="utf-8")
-    print(f"[OK] Added {len(translated_items)} translated strings to {override_path}")
+    print(f"[OK] Added {len(translated_items)} translated strings to {override_path} (failed batches: {failed_batches})")
     return 0
 
 
