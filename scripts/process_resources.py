@@ -1,7 +1,14 @@
 #!/usr/bin/env python3
 """
-Xử lý, lọc lỗi format cho aapt2, merge file override tiếng Việt và
-xuất báo cáo các dòng còn tiếng Anh từ split_config.vi.apk (và tùy chọn base.apk).
+Đọc chuỗi từ file APK ngôn ngữ đã decode (notify_vi.apk hoặc tên bất kỳ),
+tùy chọn đối chiếu với base APK, ghi đè bằng override/values-vi/*.xml,
+xuất:
+  - <out-assets-dir>/vi_strings.json   ({"plain": {...}, "html": {...}})
+  - <out-assets-dir>/vi_arrays.json    ({"array_name": [...]})
+  - <out-assets-dir>/vi_config.json    ({"target_package": ..., "locale_filter": ..., "debug_log": ...})
+  - <export-dir>/strings_vi_full.xml
+  - <export-dir>/strings_en_remaining.xml
+  - <export-dir>/build_stats.json
 Chỉ dùng thư viện chuẩn Python 3.
 """
 import argparse
@@ -51,7 +58,6 @@ VI_DIACRITIC_RE = re.compile(
     r"ÒÓỎÕỌÔỒỐỔỖỘƠỜỚỞỠỢÙÚỦŨỤƯỪỨỬỮỰỲÝỶỸỴĐ]"
 )
 
-# Chỉ khớp token printf hợp lệ của Java/Android (tránh khớp nhầm "15% rồi" hay "99% của")
 PRINTF_TOKEN_RE = re.compile(
     r"%%"
     r"|%(\d+)\$[-#+0,(]*\d*(?:\.\d+)?(?:[tT][A-Za-z]|[bBhHsScCdoxXeEfgGaA])"
@@ -97,25 +103,6 @@ def xml_escape_attr(text: str) -> str:
     )
 
 
-def sanitize_android_apostrophes(text: str) -> str:
-    stripped = text.strip()
-    if len(stripped) >= 2 and stripped.startswith('"') and stripped.endswith('"'):
-        return text
-
-    out: List[str] = []
-    for i, ch in enumerate(text):
-        if ch == "'":
-            bs_count = 0
-            j = i - 1
-            while j >= 0 and text[j] == "\\":
-                bs_count += 1
-                j -= 1
-            out.append("\\'" if bs_count % 2 == 0 else "'")
-        else:
-            out.append(ch)
-    return "".join(out)
-
-
 def short_tag_name(tag: str) -> str:
     if tag.startswith("{"):
         ns, local = tag[1:].split("}", 1)
@@ -125,63 +112,120 @@ def short_tag_name(tag: str) -> str:
     return tag
 
 
-def serialize_inner_xml(el: ET.Element, escape_apos: bool = True) -> str:
-    parts: List[str] = []
-    if el.text:
-        txt = sanitize_android_apostrophes(el.text) if escape_apos else el.text
-        parts.append(xml_escape_text(txt))
+def unescape_android_text(text: str, strip_outer_quotes: bool = False) -> str:
+    s = text
+    if strip_outer_quotes:
+        st = s.strip()
+        if len(st) >= 2 and st.startswith('"') and st.endswith('"'):
+            s = st[1:-1]
 
+    out: List[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = s[i + 1]
+            if nxt == "n":
+                out.append("\n")
+                i += 2
+            elif nxt == "t":
+                out.append("\t")
+                i += 2
+            elif nxt == "r":
+                out.append("\r")
+                i += 2
+            elif nxt in ("'", '"', "\\", "@", "?"):
+                out.append(nxt)
+                i += 2
+            elif nxt == "u" and i + 5 < n:
+                hx = s[i + 2 : i + 6]
+                if re.fullmatch(r"[0-9a-fA-F]{4}", hx):
+                    out.append(chr(int(hx, 16)))
+                    i += 6
+                else:
+                    out.append(nxt)
+                    i += 2
+            else:
+                out.append(nxt)
+                i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def has_real_html_child(el: ET.Element) -> bool:
     for child in el:
         tag = short_tag_name(child.tag)
+        if tag.startswith("xliff:"):
+            if has_real_html_child(child):
+                return True
+        else:
+            return True
+    return False
+
+
+def element_to_runtime_value(el: ET.Element) -> Tuple[str, bool]:
+    is_html = has_real_html_child(el)
+
+    def render_plain(node: ET.Element, is_root: bool) -> str:
+        parts: List[str] = []
+        if node.text:
+            parts.append(unescape_android_text(node.text, strip_outer_quotes=is_root and len(node) == 0))
+        for ch in node:
+            parts.append(render_plain(ch, False))
+            if ch.tail:
+                parts.append(unescape_android_text(ch.tail, False))
+        return "".join(parts)
+
+    def render_html(node: ET.Element) -> str:
+        parts: List[str] = []
+        if node.text:
+            txt = unescape_android_text(node.text, False)
+            parts.append(xml_escape_text(txt).replace("\n", "<br/>"))
+        for ch in node:
+            tag = short_tag_name(ch.tag)
+            if tag.startswith("xliff:"):
+                parts.append(render_html(ch))
+            else:
+                attrs = "".join(
+                    f' {short_tag_name(k)}="{xml_escape_attr(v)}"'
+                    for k, v in ch.attrib.items()
+                )
+                inner = render_html(ch)
+                if inner or tag not in ("br", "hr"):
+                    parts.append(f"<{tag}{attrs}>{inner}</{tag}>")
+                else:
+                    parts.append(f"<{tag}{attrs}/>")
+            if ch.tail:
+                tail = unescape_android_text(ch.tail, False)
+                parts.append(xml_escape_text(tail).replace("\n", "<br/>"))
+        return "".join(parts)
+
+    if is_html:
+        return render_html(el), True
+    return render_plain(el, True), False
+
+
+def serialize_inner_xml_raw(el: ET.Element) -> str:
+    parts: List[str] = []
+    if el.text:
+        parts.append(xml_escape_text(el.text))
+    for ch in el:
+        tag = short_tag_name(ch.tag)
         attrs = "".join(
             f' {short_tag_name(k)}="{xml_escape_attr(v)}"'
-            for k, v in child.attrib.items()
+            for k, v in ch.attrib.items()
         )
-        inner = serialize_inner_xml(child, escape_apos=escape_apos)
+        inner = serialize_inner_xml_raw(ch)
         if inner:
             parts.append(f"<{tag}{attrs}>{inner}</{tag}>")
         else:
             parts.append(f"<{tag}{attrs}/>")
-        if child.tail:
-            tail = sanitize_android_apostrophes(child.tail) if escape_apos else child.tail
-            parts.append(xml_escape_text(tail))
+        if ch.tail:
+            parts.append(xml_escape_text(ch.tail))
     return "".join(parts)
-
-
-def needs_formatted_false(plain_text: str) -> bool:
-    """
-    Trả về True nếu chuỗi có nguy cơ làm aapt2 lỗi:
-      - >= 2 placeholder không đánh số (%s, %d...)
-      - trộn lẫn placeholder có số (%1$s) và không số (%s)
-      - dấu '%' đứng lẻ (như "15% rồi" hoặc "99%")
-    """
-    if "%" not in plain_text:
-        return False
-
-    numbered = 0
-    unnumbered = 0
-    covered = [False] * len(plain_text)
-
-    for m in PRINTF_TOKEN_RE.finditer(plain_text):
-        token = m.group(0)
-        for idx in range(m.start(), m.end()):
-            covered[idx] = True
-        if token == "%%":
-            continue
-        if m.group(1):
-            numbered += 1
-        else:
-            unnumbered += 1
-
-    for idx, ch in enumerate(plain_text):
-        if ch == "%" and not covered[idx]:
-            return True
-
-    if unnumbered >= 2:
-        return True
-    if numbered >= 1 and unnumbered >= 1:
-        return True
-    return False
 
 
 def get_plain_text(el: ET.Element) -> str:
@@ -242,17 +286,15 @@ def load_xml_safe(path: Path) -> Optional[ET.Element]:
 def parse_resources_from_dirs(
     dirs: List[Path],
     include_libs: bool,
-    allow_refs: bool,
     skip_non_translatable: bool = False,
-) -> Tuple[Dict[str, dict], Dict[str, List[str]], Dict[str, List[Tuple[str, str]]], dict]:
+) -> Tuple[Dict[str, dict], Dict[str, List[str]], int, dict]:
     strings: Dict[str, dict] = {}
     arrays: Dict[str, List[str]] = {}
-    plurals: Dict[str, List[Tuple[str, str]]] = {}
+    plurals_count = 0
     counters = {
         "skipped_lib": 0,
         "skipped_ref": 0,
         "skipped_non_translatable": 0,
-        "auto_unformatted": 0,
     }
 
     for d in dirs:
@@ -277,18 +319,17 @@ def parse_resources_from_dirs(
 
                 if tag == "string":
                     plain = get_plain_text(el)
-                    if not allow_refs and is_resource_ref(plain):
+                    if is_resource_ref(plain):
                         counters["skipped_ref"] += 1
                         continue
-                    inner = serialize_inner_xml(el, escape_apos=True)
-                    fmt_attr = el.attrib.get("formatted")
-                    if fmt_attr != "false" and needs_formatted_false(plain):
-                        fmt_attr = "false"
-                        counters["auto_unformatted"] += 1
+                    runtime_val, is_html = element_to_runtime_value(el)
+                    raw_xml = serialize_inner_xml_raw(el)
                     strings[name] = {
-                        "xml": inner,
+                        "runtime": runtime_val,
+                        "is_html": is_html,
+                        "xml": raw_xml,
                         "plain": plain,
-                        "formatted": fmt_attr,
+                        "formatted": el.attrib.get("formatted"),
                     }
 
                 elif tag == "string-array":
@@ -297,11 +338,12 @@ def parse_resources_from_dirs(
                     for item in el:
                         if short_tag_name(item.tag) != "item":
                             continue
-                        plain = get_plain_text(item)
-                        if not allow_refs and is_resource_ref(plain):
+                        p = get_plain_text(item)
+                        if is_resource_ref(p):
                             bad = True
                             break
-                        items.append(serialize_inner_xml(item, escape_apos=True))
+                        val, _ = element_to_runtime_value(item)
+                        items.append(val)
                     if bad:
                         counters["skipped_ref"] += 1
                         continue
@@ -309,103 +351,27 @@ def parse_resources_from_dirs(
                         arrays[name] = items
 
                 elif tag == "plurals":
-                    q_items: List[Tuple[str, str]] = []
-                    bad = False
-                    for item in el:
-                        if short_tag_name(item.tag) != "item":
-                            continue
-                        qty = item.attrib.get("quantity", "").strip()
-                        plain = get_plain_text(item)
-                        if not qty:
-                            continue
-                        if not allow_refs and is_resource_ref(plain):
-                            bad = True
-                            break
-                        q_items.append((qty, serialize_inner_xml(item, escape_apos=True)))
-                    if bad:
-                        counters["skipped_ref"] += 1
-                        continue
-                    if q_items:
-                        plurals[name] = q_items
+                    plurals_count += 1
 
-    return strings, arrays, plurals, counters
+    return strings, arrays, plurals_count, counters
 
 
-def write_strings_xml(path: Path, strings: Dict[str, dict], comment: Optional[str] = None) -> None:
+def write_xml_report(path: Path, entries: List[Tuple[Optional[str], str, dict]], header_comment: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    lines = [
-        '<?xml version="1.0" encoding="utf-8"?>',
-        f'<resources xmlns:xliff="{XLIFF_NS}">',
-    ]
-    if comment:
-        lines.append(f"    <!-- {comment} -->")
-    for name in sorted(strings.keys()):
-        entry = strings[name]
-        attrs = f'name="{xml_escape_attr(name)}"'
-        if entry.get("formatted") == "false":
-            attrs += ' formatted="false"'
-        lines.append(f'    <string {attrs}>{entry["xml"]}</string>')
-    lines.append("</resources>\n")
-    path.write_text("\n".join(lines), encoding="utf-8")
-
-
-def write_arrays_xml(path: Path, arrays: Dict[str, List[str]]) -> None:
-    if not arrays:
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    lines = [
-        '<?xml version="1.0" encoding="utf-8"?>',
-        f'<resources xmlns:xliff="{XLIFF_NS}">',
-    ]
-    for name in sorted(arrays.keys()):
-        lines.append(f'    <string-array name="{xml_escape_attr(name)}">')
-        for item_xml in arrays[name]:
-            lines.append(f"        <item>{item_xml}</item>")
-        lines.append("    </string-array>")
-    lines.append("</resources>\n")
-    path.write_text("\n".join(lines), encoding="utf-8")
-
-
-def write_plurals_xml(path: Path, plurals: Dict[str, List[Tuple[str, str]]]) -> None:
-    if not plurals:
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    lines = [
-        '<?xml version="1.0" encoding="utf-8"?>',
-        f'<resources xmlns:xliff="{XLIFF_NS}">',
-    ]
-    for name in sorted(plurals.keys()):
-        lines.append(f'    <plurals name="{xml_escape_attr(name)}">')
-        for qty, item_xml in plurals[name]:
-            lines.append(f'        <item quantity="{xml_escape_attr(qty)}">{item_xml}</item>')
-        lines.append("    </plurals>")
-    lines.append("</resources>\n")
-    path.write_text("\n".join(lines), encoding="utf-8")
-
-
-def write_remaining_en_xml(path: Path, entries: List[Tuple[str, str, dict]], has_base: bool) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    mode_label = (
-        "So sánh với base.apk (MISSING_IN_VI + SAME_AS_EN)"
-        if has_base
-        else "Tự nhận diện chuỗi không dấu tiếng Việt trong split_config.vi.apk (LIKELY_EN)"
-    )
     lines = [
         '<?xml version="1.0" encoding="utf-8"?>',
         f'<resources xmlns:xliff="{XLIFF_NS}">',
         "    <!--",
-        "        Danh sách chuỗi chưa dịch / còn tiếng Anh.",
-        "        Dịch các dòng cần sửa rồi copy các thẻ <string ...>...</string> dán vào",
-        "        override/values-vi/strings.xml và Commit để GitHub Actions tự build Release mới.",
-        f"        Chế độ đối chiếu: {mode_label}",
-        "        Lưu ý: giữ nguyên %s, %d, %1$s, %2$d, %% và thẻ HTML (<b>, <i>, <xliff:g>...)",
+        f"        {header_comment}",
+        "        Giữ nguyên %s, %d, %1$s, %2$d, %% và thẻ HTML (<b>, <i>, <xliff:g>...) khi sửa.",
         "    -->",
     ]
     for reason, name, entry in entries:
         attrs = f'name="{xml_escape_attr(name)}"'
         if entry.get("formatted") == "false":
             attrs += ' formatted="false"'
-        lines.append(f"    <!-- {reason} -->")
+        if reason:
+            lines.append(f"    <!-- {reason} -->")
         lines.append(f'    <string {attrs}>{entry["xml"]}</string>')
     lines.append("</resources>\n")
     path.write_text("\n".join(lines), encoding="utf-8")
@@ -413,121 +379,145 @@ def write_remaining_en_xml(path: Path, entries: List[Tuple[str, str, dict]], has
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--vi-res-dir", default="")
+    parser.add_argument("--lang-res-dir", default="")
     parser.add_argument("--base-res-dir", default="")
     parser.add_argument("--override-dir", default="override/values-vi")
-    parser.add_argument("--out-res-dir", required=True)
-    parser.add_argument("--out-locale", default="values-vi")
-    parser.add_argument("--mode", choices=("merge_split", "override_only"), default="merge_split")
+    parser.add_argument("--out-assets-dir", required=True)
     parser.add_argument("--export-dir", required=True)
+    parser.add_argument("--target-package", required=True)
+    parser.add_argument("--locale-filter", choices=("vi", "all"), default="vi")
+    parser.add_argument("--mode", choices=("merge_split", "override_only"), default="merge_split")
+    parser.add_argument("--debug-log", action="store_true")
     parser.add_argument("--include-libs", action="store_true")
-    parser.add_argument("--allow-refs", action="store_true")
     args = parser.parse_args()
 
-    vi_res_dir = Path(args.vi_res_dir) if args.vi_res_dir else None
+    lang_res_dir = Path(args.lang_res_dir) if args.lang_res_dir else None
     base_res_dir = Path(args.base_res_dir) if args.base_res_dir else None
     override_dir = Path(args.override_dir)
-    out_locale_dir = Path(args.out_res_dir) / args.out_locale
+    out_assets_dir = Path(args.out_assets_dir)
     export_dir = Path(args.export_dir)
+    out_assets_dir.mkdir(parents=True, exist_ok=True)
     export_dir.mkdir(parents=True, exist_ok=True)
 
-    vi_dirs = collect_values_dirs(vi_res_dir, ("values", "values-vi", "values-vi-rVN", "values-vi-*"))
-    vi_strings, vi_arrays, vi_plurals, vi_cnt = parse_resources_from_dirs(
-        vi_dirs, include_libs=args.include_libs, allow_refs=args.allow_refs
+    lang_dirs = collect_values_dirs(lang_res_dir, ("values-vi", "values-vi-rVN", "values-vi-*"))
+    if not lang_dirs:
+        lang_dirs = collect_values_dirs(lang_res_dir, ("values",))
+    lang_strings, lang_arrays, lang_plurals_cnt, lang_cnt = parse_resources_from_dirs(
+        lang_dirs, include_libs=args.include_libs
     )
 
     ov_dirs = [override_dir] if override_dir.is_dir() else []
-    ov_strings, ov_arrays, ov_plurals, ov_cnt = parse_resources_from_dirs(
-        ov_dirs, include_libs=True, allow_refs=args.allow_refs
+    ov_strings, ov_arrays, _, ov_cnt = parse_resources_from_dirs(
+        ov_dirs, include_libs=True
     )
 
     base_dirs = collect_values_dirs(base_res_dir, ("values",))
     base_strings, _, _, _ = parse_resources_from_dirs(
-        base_dirs,
-        include_libs=args.include_libs,
-        allow_refs=args.allow_refs,
-        skip_non_translatable=True,
+        base_dirs, include_libs=args.include_libs, skip_non_translatable=True
     )
 
     if args.mode == "merge_split":
-        final_strings = dict(vi_strings)
+        final_strings = dict(lang_strings)
         final_strings.update(ov_strings)
 
-        final_arrays = dict(vi_arrays)
+        final_arrays = dict(lang_arrays)
         final_arrays.update(ov_arrays)
-
-        final_plurals = dict(vi_plurals)
-        final_plurals.update(ov_plurals)
     else:
         final_strings = dict(ov_strings)
         final_arrays = dict(ov_arrays)
-        final_plurals = dict(ov_plurals)
 
-    total_entries = len(final_strings) + len(final_arrays) + len(final_plurals)
-    if total_entries == 0:
+    if not final_strings and not final_arrays:
         print(
-            "[ERROR] Không có chuỗi tài nguyên nào để đóng gói! "
-            "Hãy upload split_config.vi.apk vào input/ hoặc thêm thẻ <string> vào override/values-vi/strings.xml.",
+            "[ERROR] Không có chuỗi nào để đóng gói vào module Vector! "
+            "Hãy upload file APK ngôn ngữ (VD: notify_vi.apk) vào input/ hoặc thêm <string> vào override/values-vi/strings.xml.",
             file=sys.stderr,
         )
         return 2
 
-    if final_strings:
-        write_strings_xml(out_locale_dir / "strings.xml", final_strings)
-    write_arrays_xml(out_locale_dir / "arrays.xml", final_arrays)
-    write_plurals_xml(out_locale_dir / "plurals.xml", final_plurals)
+    plain_map: Dict[str, str] = {}
+    html_map: Dict[str, str] = {}
+    for name in sorted(final_strings.keys()):
+        entry = final_strings[name]
+        if entry["is_html"]:
+            html_map[name] = entry["runtime"]
+        else:
+            plain_map[name] = entry["runtime"]
 
-    merged_for_audit = dict(vi_strings)
-    merged_for_audit.update(ov_strings)
-
-    write_strings_xml(
-        export_dir / "strings_vi_full.xml",
-        merged_for_audit,
-        comment="Toàn bộ chuỗi tiếng Việt đã gộp từ split_config.vi.apk + override/values-vi/strings.xml",
+    (out_assets_dir / "vi_strings.json").write_text(
+        json.dumps({"plain": plain_map, "html": html_map}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (out_assets_dir / "vi_arrays.json").write_text(
+        json.dumps(final_arrays, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (out_assets_dir / "vi_config.json").write_text(
+        json.dumps(
+            {
+                "target_package": args.target_package,
+                "locale_filter": args.locale_filter,
+                "debug_log": args.debug_log,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
     )
 
-    remaining_en: List[Tuple[str, str, dict]] = []
+    merged_audit = dict(lang_strings)
+    merged_audit.update(ov_strings)
+
+    write_xml_report(
+        export_dir / "strings_vi_full.xml",
+        [(None, k, merged_audit[k]) for k in sorted(merged_audit.keys())],
+        "Toàn bộ chuỗi tiếng Việt đã gộp từ input APK + override/values-vi/strings.xml",
+    )
+
+    remaining_en: List[Tuple[Optional[str], str, dict]] = []
     if base_strings:
         for name in sorted(base_strings.keys()):
             en_entry = base_strings[name]
             en_plain = en_entry["plain"].strip()
             if not en_plain or not re.search(r"[A-Za-z]{2,}", en_plain):
                 continue
-            cur = merged_for_audit.get(name)
+            cur = merged_audit.get(name)
             if cur is None:
                 remaining_en.append(("MISSING_IN_VI", name, en_entry))
             elif cur["plain"].strip() == en_plain and detect_likely_english(name, en_plain):
                 remaining_en.append(("SAME_AS_EN", name, cur))
     else:
-        for name in sorted(merged_for_audit.keys()):
-            entry = merged_for_audit[name]
+        for name in sorted(merged_audit.keys()):
+            entry = merged_audit[name]
             if detect_likely_english(name, entry["plain"]):
                 remaining_en.append(("LIKELY_EN", name, entry))
 
-    write_remaining_en_xml(
+    mode_label = (
+        "Đối chiếu trực tiếp với base APK (MISSING_IN_VI + SAME_AS_EN)"
+        if base_strings
+        else "Tự nhận diện chuỗi không dấu tiếng Việt trong APK ngôn ngữ (LIKELY_EN)"
+    )
+    write_xml_report(
         export_dir / "strings_en_remaining.xml",
         remaining_en,
-        has_base=bool(base_strings),
+        f"Danh sách chuỗi chưa dịch ({mode_label}). Copy thẻ <string> đã dịch vào override/values-vi/strings.xml rồi Commit.",
     )
 
     stats = {
         "mode": args.mode,
-        "target_locale": args.out_locale,
-        "vi_dirs_found": [str(p) for p in vi_dirs],
+        "locale_filter": args.locale_filter,
+        "target_package": args.target_package,
+        "lang_dirs_found": [str(p) for p in lang_dirs],
         "has_base_apk_diff": bool(base_strings),
-        "split_strings_count": len(vi_strings),
-        "split_arrays_count": len(vi_arrays),
-        "split_plurals_count": len(vi_plurals),
+        "input_strings_count": len(lang_strings),
+        "input_arrays_count": len(lang_arrays),
+        "input_plurals_ignored": lang_plurals_cnt,
         "override_strings_count": len(ov_strings),
         "override_arrays_count": len(ov_arrays),
-        "override_plurals_count": len(ov_plurals),
-        "compiled_strings_count": len(final_strings),
-        "compiled_arrays_count": len(final_arrays),
-        "compiled_plurals_count": len(final_plurals),
+        "packed_plain_strings": len(plain_map),
+        "packed_html_strings": len(html_map),
+        "packed_arrays": len(final_arrays),
         "remaining_en_count": len(remaining_en),
-        "skipped_lib_strings": vi_cnt["skipped_lib"],
-        "skipped_ref_entries": vi_cnt["skipped_ref"] + ov_cnt["skipped_ref"],
-        "auto_formatted_false": vi_cnt["auto_unformatted"] + ov_cnt["auto_unformatted"],
+        "skipped_lib_strings": lang_cnt["skipped_lib"],
+        "skipped_ref_entries": lang_cnt["skipped_ref"] + ov_cnt["skipped_ref"],
     }
     (export_dir / "build_stats.json").write_text(
         json.dumps(stats, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"

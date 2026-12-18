@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sinh file dist/release_notes.md kèm thống kê chuỗi và SHA-256."""
+"""Sinh Release Notes cho file APK module chạy trên Vector."""
 import hashlib
 import json
 import os
@@ -17,46 +17,45 @@ def sha256_file(path: Path) -> str:
 def main() -> None:
     dist = Path("dist")
     apk_name = os.environ["APK_NAME"]
-    zip_name = os.environ["ZIP_NAME"]
     version_name = os.environ["VERSION_NAME"]
-    target_pkg = os.environ["TARGET_PKG"]
-    overlay_pkg = os.environ["OVERLAY_PKG"]
+    module_pkg = os.environ["MODULE_PKG"]
     app_ver = os.environ.get("APP_VER", "unknown")
-    vi_apk = os.environ.get("VI_APK") or "(không có)"
+    lang_apk = os.environ.get("LANG_APK") or "(không có)"
+    base_apk = os.environ.get("BASE_APK") or "(không có)"
 
     s = json.loads((dist / "build_stats.json").read_text(encoding="utf-8"))
     apk_sha = sha256_file(dist / apk_name)
-    zip_sha = sha256_file(dist / zip_name)
 
     lines = [
-        f"## Notify for Xiaomi - Việt hóa RRO ({version_name})",
+        f"## Notify for Xiaomi - Việt hóa (Vector Module) {version_name}",
         "",
-        f"- **Target package:** `{target_pkg}` (app version: `{app_ver}`)",
-        f"- **Overlay package:** `{overlay_pkg}`",
-        f"- **Build mode:** `{s['mode']}` | **Locale:** `{s['target_locale']}`",
-        f"- **Source APK:** `{vi_apk}`",
+        f"- **Target package:** `{s['target_package']}` (app version: `{app_ver}`)",
+        f"- **Module package:** `{module_pkg}` (Xposed API 82 / `IXposedHookInitPackageResources`)",
+        f"- **Mode:** `{s['mode']}` | **Locale filter:** `{s['locale_filter']}`",
+        f"- **Input language APK:** `{lang_apk}`",
+        f"- **Input base APK (đối chiếu):** `{base_apk}`",
         "",
-        "### Thống kê chuỗi",
+        "### Thống kê chuỗi đã đóng gói vào APK",
         "| Mục | Số lượng |",
         "| :--- | ---: |",
-        f"| Chuỗi lấy từ split APK | {s['split_strings_count']} (arrays: {s['split_arrays_count']}, plurals: {s['split_plurals_count']}) |",
-        f"| Chuỗi ghi đè từ `override/values-vi/` | {s['override_strings_count']} (arrays: {s['override_arrays_count']}, plurals: {s['override_plurals_count']}) |",
-        f"| Tổng đóng gói vào RRO APK | {s['compiled_strings_count']} strings, {s['compiled_arrays_count']} arrays, {s['compiled_plurals_count']} plurals |",
-        f"| Tự thêm `formatted=\"false\"` tránh lỗi aapt2 | {s['auto_formatted_false']} |",
-        f"| Bỏ qua tham chiếu `@/...` (chưa có base) | {s['skipped_ref_entries']} |",
+        f"| Chuỗi đọc từ APK ngôn ngữ | {s['input_strings_count']} (arrays: {s['input_arrays_count']}) |",
+        f"| Chuỗi ghi đè từ `override/values-vi/` | {s['override_strings_count']} (arrays: {s['override_arrays_count']}) |",
+        f"| Đóng gói `vi_strings.json` (plain / html) | {s['packed_plain_strings']} / {s['packed_html_strings']} |",
+        f"| Đóng gói `vi_arrays.json` | {s['packed_arrays']} |",
+        f"| Bỏ qua `plurals` (XResources không thay bằng chuỗi đơn) | {s['input_plurals_ignored']} |",
+        f"| Bỏ qua tham chiếu `@/...` / `?attr/...` | {s['skipped_ref_entries']} |",
         f"| Bỏ qua chuỗi thư viện (`abc_*`, `mtrl_*`...) | {s['skipped_lib_strings']} |",
         f"| Dòng còn tiếng Anh (`strings_en_remaining.xml`) | **{s['remaining_en_count']}** |",
         "",
-        "### File phát hành & SHA-256",
-        f"- `{zip_name}` (module APatch): `{zip_sha}`",
-        f"- `{apk_name}` (RRO APK lẻ): `{apk_sha}`",
-        "- `strings_en_remaining.xml`: tải về dịch tiếp, dán vào `override/values-vi/strings.xml` rồi commit để tự build bản mới.",
-        "- `strings_vi_full.xml`: toàn bộ chuỗi tiếng Việt đã gộp.",
+        "### File phát hành",
+        f"- `{apk_name}` — SHA-256: `{apk_sha}`",
+        "- `strings_en_remaining.xml` — tải về dịch, dán các thẻ `<string>` vào `override/values-vi/strings.xml` rồi commit.",
+        "*(Ghi chú: `strings_vi_full.xml` và `build_stats.json` vẫn được lưu trong mục Artifacts của tab Actions nếu cần tra cứu.)*",
         "",
-        "### Kiểm tra sau khi flash APatch + Reboot",
-        "```bash",
-        f'su -c "cmd overlay list {target_pkg}"',
-        "```",
+        "### Cài đặt trên Vector",
+        f"1. Cài `{apk_name}` trực tiếp như APK thường (không cần APatch module).",
+        f"2. Mở **Vector Manager** → **Modules** → bật **Notify for Xiaomi - Viet hoa (Vector)** → tích chọn scope `{s['target_package']}`.",
+        f"3. Force-stop `{s['target_package']}` rồi mở lại app. Xem dòng `[NotifyViVector]` trong **Logs** của Vector để kiểm tra số chuỗi đã nạp.",
         "",
     ]
     (dist / "release_notes.md").write_text("\n".join(lines), encoding="utf-8")
